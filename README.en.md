@@ -80,6 +80,33 @@ dsh plugin --profile web add github:dongsheng123132/dsh-project-gallery
 
 Restart DSH afterwards. The entry point sits in the left tool area (position varies slightly by DSH version).
 
+### Windows install (and update)
+
+Desktop (recommended; the app updates itself): download the Windows x64 build from
+[the official page](https://www.deepseek.com/download/) (fixed link
+`https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe`, Windows 10+), then
+**Settings → Plugins → Add plugin** → `dsh-project-gallery`. Update the app with **Check for Updates…**;
+update the plugin from the Plugins page.
+
+CLI (no background auto-update):
+
+```sh
+npm install -g pnpm                                 # the CLI needs pnpm; Desktop bundles it
+npm install -g @deepseek-ai/dsh@latest
+dsh plugin --profile web add dsh-project-gallery
+```
+
+For side-by-side versions, the community `dshvm` (not affiliated with DeepSeek):
+
+```sh
+npm install -g @dsh-so/dshvm
+dshvm setup
+dshvm install 0.2.2-rc.5
+dshvm use 0.2.2-rc.5
+```
+
+Plugins do not silently auto-update: click **Update** on the Plugins page, or remove and add again.
+
 ## Found in the plugin market
 
 This repository's root `plugin-index.json` is a plugin-market index source:
@@ -114,7 +141,7 @@ npm run shots                                    # regenerate the demo screensho
   re-alignment. When it cannot find rows, only the 📷 global album remains.
 - Session rows inside search results have no `data-row-key`; hover does not apply there — use the global album.
 - The same image in several sessions keeps one association per session (this reflects the real state; no cross-session merge).
-- Only measured on macOS so far (CLI 0.2.2-rc.1 / desktop 0.2.2-rc.3); Windows desktop is unverified.
+- Desktop UI measured on macOS only (CLI 0.2.2-rc.1 / desktop 0.2.2-rc.3); Windows ran the index benchmark ([PERF.md](https://github.com/dongsheng123132/dsh-project-gallery/blob/main/PERF.md)), Windows desktop UI is unverified.
 
 ## License
 

@@ -111,6 +111,35 @@ clone 本仓库后本地装：`node scripts/install.mjs --profile desktop`。
 
 装好后重启 DSH，左侧工具区会出现入口（不同 DSH 版本位置略有差异）。
 
+### Windows 上装（和更新）
+
+桌面版（推荐，本体自带更新）：
+
+1. 打开 [DeepSeek 下载页](https://www.deepseek.com/download/) → 下载 Windows 版
+   （固定链接 `https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe`，Windows 10+ / x64）。
+2. 设置 → 插件 → 添加插件，填 `dsh-project-gallery`，重启 DSH。
+3. 更新：菜单 **检查更新…** 看本体新版；插件有新版时在插件页点「更新」。
+
+命令行（CLI）：
+
+```sh
+npm install -g pnpm                                 # CLI 装插件需要 pnpm（桌面版自带，不用另装）
+npm install -g @deepseek-ai/dsh@latest              # 装/升级本体
+dsh plugin --profile web add dsh-project-gallery    # 装插件（桌面版把 web 换成 desktop）
+```
+
+CLI 没有后台自动更新：升级本体就再跑一次 `npm install -g @deepseek-ai/dsh@latest`。
+要多版本并存用社区工具 dshvm（与 DeepSeek 官方无隶属）：
+
+```sh
+npm install -g @dsh-so/dshvm
+dshvm setup
+dshvm install 0.2.2-rc.5
+dshvm use 0.2.2-rc.5
+```
+
+> 插件本身没有静默自动升级：要换新版本，在插件页点「更新」，或先 `remove` 再 `add`。
+
 ## 在 DSH 插件市场里搜到它
 
 本仓库根目录的 `plugin-index.json` 就是一条插件市场索引源，不用起服务：
@@ -143,7 +172,7 @@ npm run shots          # 重新生成演示图（需要 playwright）
 ## 已知限制
 
 - 悬停预览依赖宿主 DOM（`data-row-key`）与几何推断，DSH 大版本升级后可能需要重新对位；取不到就只剩「📷 全盘相册」。
-- 目前只在 macOS 上实测（CLI 0.2.2-rc.1 / 桌面版 0.2.2-rc.3）；Windows 桌面版未验证。
+- macOS 上做过桌面版界面实测（CLI 0.2.2-rc.1 / 桌面版 0.2.2-rc.3）；Windows 只跑过索引基准（见 [PERF.md](https://github.com/dongsheng123132/dsh-project-gallery/blob/main/PERF.md)），Windows 桌面版界面未实测。
 - 搜索结果里的会话行没有 `data-row-key`，悬停不生效，请用全局相册。
 - 同一张图出现在多个会话时，各会话各自保留一条关联（这是真实状态，不做跨会话合并）。
 
@@ -161,6 +190,8 @@ npm run shots          # 重新生成演示图（需要 playwright）
 **占资源吗？** 平时不占 CPU（无常驻定时器），开销只在索引过期且你正在看图时发生。实测数字见 [PERF.md](https://github.com/dongsheng123132/dsh-project-gallery/blob/main/PERF.md)。
 
 **隐私？** 只读本机文件，不发网络请求、无遥测；索引与缩略图缓存都在本机。
+
+**怎么更新到新版？** 三件事互相独立：DSH 桌面版走应用内「检查更新…」；CLI 重跑 `npm install -g @deepseek-ai/dsh@latest`；插件在插件页点「更新」（或 remove 后重装），不需要重装 DSH。
 
 **怎么卸载？** `dsh plugin --profile web remove dsh-project-gallery`，再删掉 `~/.dsh/cache/dsh-session-gallery` 即可。
 
