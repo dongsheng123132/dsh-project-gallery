@@ -88,6 +88,10 @@ async function sendFetchResponse(res, response) {
   response.headers.forEach((value, key) => {
     headers[key] = value
   })
+  if (response.status === 304) {
+    res.writeHead(response.status, headers)
+    return res.end()
+  }
   const buffer = Buffer.from(await response.arrayBuffer())
   headers['content-length'] = String(buffer.length)
   res.writeHead(response.status, headers)

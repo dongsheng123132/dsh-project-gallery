@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { apply } from '../adapters/dsh-plugin/plugin.mjs'
 
 function makeDirs() {
@@ -53,10 +54,35 @@ async function mount({ connection, workspaceRegistry } = {}) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address()
   return {
+    dirs,
     base: `http://127.0.0.1:${port}`,
     close: () => new Promise(resolve => server.close(resolve)),
   }
 }
+
+test('宿主路由保留图片条件请求，304 不覆盖缓存实体长度', async t => {
+  const app = await mount()
+  t.after(() => app.close())
+  const cwd = path.join(app.dirs.sessionsRoot, '--project--')
+  const dir = path.join(cwd, 'session-test')
+  fs.mkdirSync(dir, { recursive: true })
+  const header = { type: 'session', version: 4, id: 'session-test', createdAt: Date.now(), cwd }
+  fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(JSON.stringify(header) + '\n')))
+  const file = path.join(cwd, 'demo.gif')
+  fs.writeFileSync(file, Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64'))
+  const url = app.base + '/session-gallery/api/file?path=' + encodeURIComponent(file)
+  const response = await fetch(url)
+  assert.equal(response.status, 200)
+  const etag = response.headers.get('etag')
+  assert.ok(etag)
+  await response.arrayBuffer()
+  const cached = await fetch(url, { headers: { 'if-none-match': etag } })
+  assert.equal(cached.status, 304)
+  assert.equal(cached.headers.get('etag'), etag)
+  assert.equal(cached.headers.get('cache-control'), 'private, no-cache')
+  assert.equal(cached.headers.get('content-length'), null)
+  assert.equal(cached.body, null)
+})
 
 test('宿主没有 workspaceRegistry：插件照样起来，summary 正常返回', async () => {
   const app = await mount()

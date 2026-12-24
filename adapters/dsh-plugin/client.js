@@ -54,6 +54,7 @@ window.__ModuleLoader__.load({
 
     const STYLE_ID = 'dsh-session-gallery-style'
     const CSS = `
+      @keyframes sg-fade { from { opacity: 0; } to { opacity: 1; } }
       .sg-peek {
         position: fixed;
         z-index: 5200;
@@ -199,10 +200,17 @@ window.__ModuleLoader__.load({
       return Boolean(path) && Boolean(loadMuted().projects[normPath(path)])
     }
 
+    // 侧栏行可能省略 session- 前缀，恢复时也要删掉实际保存的那一项。
+    function mutedSessionKey(sessions, sessionId) {
+      if (Object.hasOwn(sessions, sessionId)) return sessionId
+      const alternate = sessionId.startsWith('session-') ? sessionId.slice(8) : 'session-' + sessionId
+      return Object.hasOwn(sessions, alternate) ? alternate : ''
+    }
+
     function isSessionMuted(sessionId, workspacePath) {
       if (!sessionId) return false
       const model = loadMuted()
-      return Boolean(model.sessions[sessionId]) || isProjectMuted(workspacePath)
+      return Boolean(mutedSessionKey(model.sessions, sessionId)) || isProjectMuted(workspacePath)
     }
 
     function toggleProjectMute(path, title) {
@@ -222,8 +230,9 @@ window.__ModuleLoader__.load({
 
     function toggleSessionMute(sessionId, title) {
       const model = loadMuted()
-      if (model.sessions[sessionId]) {
-        delete model.sessions[sessionId]
+      const key = mutedSessionKey(model.sessions, sessionId)
+      if (key) {
+        delete model.sessions[key]
         saveMuted(model)
         toast(`已恢复这次对话的预览`)
         return false
@@ -328,7 +337,10 @@ window.__ModuleLoader__.load({
     }
 
     function thumbSrc(image) {
-      if (image.source === 'file' || image.filePath) return `${API}/thumb?path=${encodeURIComponent(image.filePath)}&w=160`
+      if (image.filePath) {
+        const ts = image.ts || image.mtime
+        return `${API}/thumb?path=${encodeURIComponent(image.filePath)}&w=160${ts ? '&v=' + encodeURIComponent(ts) : ''}`
+      }
       return `${API}/thumb?sha=${encodeURIComponent(image.sha || image.key)}&w=160`
     }
 
@@ -397,14 +409,21 @@ window.__ModuleLoader__.load({
       return hit ? hit.path : ''
     }
 
+    function workspacePathForSession(sessionId) {
+      const id = sessionId.replace(/^session-/, '')
+      return hoverState.summary?.workspaces?.find(workspace =>
+        workspace.sessions?.some(session => session.id?.replace(/^session-/, '') === id)
+      )?.path || ''
+    }
+
     function mutedKeyOf(descriptor) {
       if (descriptor.kind === 'session') return { kind: 'session', sessionId: descriptor.id }
-      return { kind: 'project', path: workspacePathFor(descriptor.id) }
+      return { kind: 'project', path: descriptor.path || workspacePathFor(descriptor.id) }
     }
 
     function isMutedTarget(descriptor) {
       const key = mutedKeyOf(descriptor)
-      return key.kind === 'session' ? isSessionMuted(key.sessionId) : isProjectMuted(key.path)
+      return key.kind === 'session' ? isSessionMuted(key.sessionId, workspacePathForSession(key.sessionId)) : isProjectMuted(key.path)
     }
 
     /** 静音行：只给一行小提示 + 恢复按钮，不是静默无反应。 */
@@ -416,7 +435,10 @@ window.__ModuleLoader__.load({
       card.style.width = '236px'
       const line = document.createElement('div')
       line.style.cssText = 'font-size:12px;color:#d6d6db;line-height:1.5;'
-      line.textContent = '🔕 这个项目已静音'
+      const key = mutedKeyOf(descriptor)
+      const sessionMuted = key.kind === 'session' && isSessionMuted(key.sessionId)
+      const projectPath = key.kind === 'session' ? workspacePathForSession(key.sessionId) : key.path
+      line.textContent = sessionMuted ? '🔕 这次对话已静音' : '🔕 这个项目已静音'
       const note = document.createElement('div')
       note.style.cssText = 'font-size:11px;color:#9a9aa1;'
       note.textContent = '按住 ⌥ 可临时查看'
@@ -425,9 +447,8 @@ window.__ModuleLoader__.load({
       restore.textContent = '恢复自动预览'
       restore.addEventListener('click', event => {
         event.stopPropagation()
-        const key = mutedKeyOf(descriptor)
-        if (key.kind === 'session') toggleSessionMute(key.sessionId, '')
-        else toggleProjectMute(key.path, '')
+        if (sessionMuted) toggleSessionMute(key.sessionId, '')
+        else if (projectPath) toggleProjectMute(projectPath, '')
         hideStrip(true)
       })
       card.append(line, note, restore)
@@ -484,6 +505,9 @@ window.__ModuleLoader__.load({
         button.className = 'sg-peek-thumb'
         button.title = image.name || ''
         const img = document.createElement('img')
+        if (image.filePath && image.sha) {
+          img.addEventListener('error', () => { img.src = thumbSrc({ sha: image.sha }) }, { once: true })
+        }
         img.src = thumbSrc(image)
         img.alt = image.name || ''
         img.loading = 'lazy'
@@ -516,9 +540,8 @@ window.__ModuleLoader__.load({
       })
       foot.append(open, all)
       {
-        const muted = data.sessionId
-          ? isSessionMuted(data.sessionId, data.projectPath)
-          : isProjectMuted(data.projectPath)
+        const inherited = isProjectMuted(data.projectPath) && !isSessionMuted(data.sessionId)
+        const muted = inherited || isSessionMuted(data.sessionId)
         const mute = document.createElement('button')
         mute.className = 'sg-icon-btn'
         mute.style.width = '26px'
@@ -528,8 +551,8 @@ window.__ModuleLoader__.load({
           : (lang === 'en' ? 'Stop previews' : '不再自动预览')
         mute.addEventListener('click', event => {
           event.stopPropagation()
-          if (data.sessionId) toggleSessionMute(data.sessionId, data.title)
-          else toggleProjectMute(data.projectPath, data.title)
+          if (data.sessionId && !inherited) toggleSessionMute(data.sessionId, data.title)
+          else toggleProjectMute(data.projectPath, data.sessionId ? '' : data.title)
           hideStrip(true)
         })
         foot.append(mute)
@@ -628,7 +651,7 @@ window.__ModuleLoader__.load({
     }
 
     function openDock(path, image, sessionId) {
-      if (!path) return
+      if (!path && !sessionId) return
       hideStrip(true)
       ensureStyle()
       if (hoverState.dock && hoverState.dockPath === path && hoverState.dockSession === (sessionId || '') && hoverState.dockFrame) {
@@ -707,6 +730,7 @@ window.__ModuleLoader__.load({
       if (session) query.set('session', session)
       return h('iframe', {
         className: 'sg-pane-frame',
+        onLoad: event => pushTheme(event.currentTarget),
         src: `${PAGE}?${query.toString()}`,
         title: TITLE[lang],
         style: { display: 'block', width: '100%', height: '100%', border: '0', background: 'transparent' },
@@ -717,8 +741,7 @@ window.__ModuleLoader__.load({
     function openRightPane(params) {
       if (typeof hoverState.openAlbumTab === 'function') {
         try {
-          hoverState.openAlbumTab(params || {})
-          return true
+          if (hoverState.openAlbumTab(params || {}) !== false) return 'pane'
         } catch (error) {
           /* 席位在但打不开（比如没有会话）：退回浮层 */
         }
@@ -726,10 +749,10 @@ window.__ModuleLoader__.load({
       const target = params || {}
       if (target.path || target.session) {
         openDock(target.path || '', null, target.session || '')
-        return false
+        return 'dock'
       }
       openGlobal()
-      return false
+      return 'global'
     }
 
     /** 全局相册：覆盖主区的浮层（不占常驻位置），Esc/✕ 关闭。 */
@@ -806,6 +829,10 @@ window.__ModuleLoader__.load({
         try {
           const data = await stripDataFor(descriptor)
           if (!data || hoverState.row !== row) return
+          if (!force && !altHeld && data.sessionId && isProjectMuted(data.projectPath)) {
+            showMutedHint(row, { kind: 'project', path: data.projectPath })
+            return
+          }
           showPeek(row, data)
         } catch (error) {
           console.warn('[project-gallery] 悬停预览失败：', error && error.message ? error.message : error)
@@ -983,33 +1010,36 @@ window.__ModuleLoader__.load({
       })
 
       on(window, 'message', event => {
-        if (event.origin !== location.origin) return
+        if (event.origin !== location.origin || !event.source) return
+        const isDock = Boolean(hoverState.dockFrame && event.source === hoverState.dockFrame.contentWindow)
+        const isGlobal = Boolean(hoverState.globalFrame && event.source === hoverState.globalFrame.contentWindow)
+        const isRightPane = Array.from(document.querySelectorAll('iframe.sg-pane-frame')).some(f => f.contentWindow === event.source)
+        if (!isDock && !isGlobal && !isRightPane) return
         const message = event.data || {}
-        if (message.type === 'dsh-gallery:expand') {
-          if (!hoverState.dock) return
-          hoverState.dock.dataset.expanded = '1'
-          placeDock(hoverState.dock, true)
-        }
-        if (message.type === 'dsh-gallery:collapse') {
-          if (!hoverState.dock) return
-          hoverState.dock.dataset.expanded = '0'
-          placeDock(hoverState.dock, false)
+        if (message.type === 'dsh-gallery:expand' || message.type === 'dsh-gallery:collapse') {
+          if (!isDock || !hoverState.dock) return
+          const expanded = message.type === 'dsh-gallery:expand'
+          hoverState.dock.dataset.expanded = expanded ? '1' : '0'
+          placeDock(hoverState.dock, expanded)
         }
         if (message.type === 'dsh-gallery:close') {
-          if (hoverState.global) closeGlobal()
-          else closeDock()
+          if (isGlobal) closeGlobal()
+          if (isDock) closeDock()
         }
         if (message.type === 'dsh-gallery:open-right') {
-          openRightPane({ path: String(message.path || ''), session: String(message.sessionId || '') })
-          if (hoverState.dock) closeDock()
+          const opened = openRightPane({ path: String(message.path || ''), session: String(message.sessionId || '') })
+          if (isDock && opened === 'pane') closeDock()
+          if (isGlobal && opened !== 'global') closeGlobal()
         }
         if (message.type === 'dsh-gallery:open-session') {
           const sessionId = String(message.sessionId || '')
-          const row = document.querySelector(`[data-row-key="session:${sessionId}"], [data-row-key="session:${sessionId.replace(/^session-/, '')}"]`)
+          if (!sessionId) return
+          const row = document.querySelector(`[data-row-key="session:${window.CSS.escape(sessionId)}"], [data-row-key="session:${window.CSS.escape(sessionId.replace(/^session-/, ''))}"]`)
           if (row) {
-            closeDock()
             row.scrollIntoView({ block: 'nearest' })
             row.click()
+            closeDock()
+            closeGlobal()
           }
         }
       })
@@ -1039,6 +1069,7 @@ window.__ModuleLoader__.load({
               document.documentElement.dataset.sgTheme = next
               if (hoverState.dockFrame) pushTheme(hoverState.dockFrame)
               if (hoverState.globalFrame) pushTheme(hoverState.globalFrame)
+              for (const frame of document.querySelectorAll('iframe.sg-pane-frame')) pushTheme(frame)
             }
           }
           push(scope.theme.getTheme())

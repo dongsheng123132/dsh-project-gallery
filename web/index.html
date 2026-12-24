@@ -52,6 +52,11 @@
               <button class="seg-item" data-kind="session">会话图</button>
               <button class="seg-item" data-kind="file" title="项目目录里的图：限深 3 层、跳过 node_modules/.git/dist、近 240 天、单张 ≤30MB（不是全盘搜索）">项目目录</button>
             </div>
+            <div class="seg seg-density" id="seg-density" title="缩略图大小：紧凑 / 标准 / 大图">
+              <button class="seg-item" data-density="sm">小</button>
+              <button class="seg-item" data-density="md">中</button>
+              <button class="seg-item" data-density="lg">大</button>
+            </div>
             <input class="search" id="search" type="search" aria-label="搜索相册" title="按 / 搜索，Esc 清除" placeholder="搜图片、会话或项目" spellcheck="false" />
             <button class="icon-btn" id="refresh" title="重建索引">↻</button>
             <button class="icon-btn" id="open-right" title="停靠到右侧栏">⇥</button>
@@ -72,15 +77,26 @@
         </div>
         <div class="lb-bar-side">
           <span class="lb-counter" id="lb-counter" aria-live="polite"></span>
+          <button type="button" class="icon-btn lb-info-toggle" id="lb-info-toggle" title="图片详情" aria-expanded="false" aria-controls="lb-info">ⓘ</button>
           <button class="icon-btn" id="lb-close" title="关闭 (Esc)">✕</button>
         </div>
       </div>
 
       <div class="lb-body">
         <button class="lb-nav lb-prev" id="lb-prev" title="上一张 (←)">‹</button>
-        <div class="lb-stage" id="lb-stage"><img class="lb-img" id="lb-img" alt="" /></div>
+        <div class="lb-stage" id="lb-stage">
+          <div class="lb-viewport" id="lb-viewport">
+            <img class="lb-img" id="lb-img" alt="" draggable="false" />
+          </div>
+          <div class="lb-zoom" id="lb-zoom" role="group" aria-label="缩放">
+            <button type="button" id="lb-zoom-out" title="缩小 (-)">−</button>
+            <button type="button" id="lb-zoom-pct" title="重置为适应窗口 (0)">适应</button>
+            <button type="button" id="lb-zoom-in" title="放大 (+)">+</button>
+            <button type="button" id="lb-zoom-actual" title="原始尺寸 1:1 (1)">1:1</button>
+          </div>
+        </div>
         <button class="lb-nav lb-next" id="lb-next" title="下一张 (→)">›</button>
-        <aside class="lb-info">
+        <aside class="lb-info" id="lb-info">
           <div class="lb-info-block">
             <div class="lb-kicker">当时在做什么</div>
             <p class="lb-prompt" id="lb-prompt"></p>

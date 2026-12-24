@@ -48,7 +48,14 @@ The second row ("All / Session / Project folder") filters by **source**: session
 
 The image does not take over the screen: image on the left, context on the right (what was being done, time,
 dimensions, size, tool, source, session, turn number, path), that session's images as a filmstrip at the bottom.
-`←/→` to page, `Esc` to step back. A 1600px rendition opens instantly; "view original" loads the full pixels.
+Use the mouse wheel or trackpad pinch to zoom, drag to pan, and double-click to switch between fit and 1:1;
+the zoom bar offers − / Fit / + / 1:1. A 1280px rendition opens instantly and upgrades to the original when you
+zoom in (or via "view original"). In narrow panes (≤760px) the details start collapsed behind ⓘ.
+
+`←/→` page, `Home`/`End` jump to the ends, `+`/`-` zoom, `0` fits, `1` shows actual pixels, `Esc` steps back.
+Modifier combinations (⌘/Ctrl/⌥) are left to the browser and host. The toolbar's small / medium / large control
+sets thumbnail density independently for full and narrow views (4 / 3 / 2 columns) without rebuilding the grid
+or losing your scroll position.
 
 ![Project panel: day-grouped grid, search, session images / on-disk images](https://raw.githubusercontent.com/dongsheng123132/dsh-project-gallery/main/docs/screenshots-demo/02-project-dock.png)
 

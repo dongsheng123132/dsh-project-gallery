@@ -34,6 +34,7 @@ const registry = indexValue.workspaces.map((workspace, position) => ({ id: `dev-
 const api = createGalleryApi({
   storeDir,
   attachmentsRoot,
+  sessionsRoot,
   getWorkspaces: () => registry,
   log: message => console.log(message),
 })
@@ -52,7 +53,7 @@ const server = http.createServer(async (request, response) => {
   if (url.pathname.startsWith('/session-gallery/api/')) {
     // 把 Node 请求包成 fetch Request，复用插件里的同一份处理器
     const body = request.method === 'POST' ? await readBody(request) : undefined
-    const fetchRequest = new Request(`http://127.0.0.1:${port}${request.url}`, { method: request.method, body })
+    const fetchRequest = new Request(url, { method: request.method, headers: request.headers, body })
     const fetchResponse = await api.handle(fetchRequest)
     response.writeHead(fetchResponse.status, Object.fromEntries(fetchResponse.headers.entries()))
     response.end(Buffer.from(await fetchResponse.arrayBuffer()))

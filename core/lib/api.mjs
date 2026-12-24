@@ -3,14 +3,29 @@
 import path from 'node:path'
 import fsp from 'node:fs/promises'
 import { buildIndex, readOrBuildIndex, attachmentPath, defaultSessionsRoot } from './build-index.mjs'
-import { scanWorkspaceImages, isNoisyRoot, mediaTypeFor } from './scan-workspace.mjs'
+import { IMAGE_EXTS, scanWorkspaceImages, isNoisyRoot, mediaTypeFor } from './scan-workspace.mjs'
 import { ensureThumb, normalizeWidth, attachmentKey, fileKey, thumbsUsage, clearThumbs } from './thumbs.mjs'
 import { recordUsage, summarizeUsage } from './usage.mjs'
 
 export const ROUTE_BASE = '/session-gallery/api'
 
-const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+const JSON_HEADERS = { 'x-content-type-options': 'nosniff', 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 const IMAGE_CACHE = 'public, max-age=86400, immutable'
+const PATH_CACHE = 'private, no-cache'
+
+function attachmentMime(buffer) {
+  const header = buffer.toString('latin1', 0, 12)
+  if (header.startsWith('\x89PNG')) return 'image/png'
+  if (header.startsWith('\xff\xd8\xff')) return 'image/jpeg'
+  if (header.startsWith('RIFF') && header.slice(8) === 'WEBP') return 'image/webp'
+  if (header.startsWith('GIF8')) return 'image/gif'
+  if (['ftypavif', 'ftypavis'].includes(header.slice(4))) return 'image/avif'
+  return ''
+}
+
+function unsupportedImage() {
+  return json({ ok: false, message: '不支持的图片类型' }, 415)
+}
 
 function json(payload, status = 200) {
   return new Response(JSON.stringify(payload), { status, headers: JSON_HEADERS })
@@ -28,13 +43,27 @@ function safeInt(value, fallback, min, max) {
 /** 工作区磁盘扫描缓存：60 秒内同一目录只扫一次。 */
 function createScanCache(ttlMs = 60000) {
   const cache = new Map()
-  return function scan(root, options) {
-    const hit = cache.get(root)
+  function scan(root, options) {
+    const key = `${path.resolve(root)}|${options?.maxDepth ?? 3}|${options?.limit ?? 600}|${options?.sinceDays ?? 240}|${options?.maxBytes ?? 30 * 1048576}`
+    const hit = cache.get(key)
     if (hit && Date.now() - hit.at < ttlMs) return hit.files
     const files = scanWorkspaceImages(root, options)
-    cache.set(root, { at: Date.now(), files })
+    cache.set(key, { at: Date.now(), files })
     return files
   }
+  scan.clear = () => cache.clear()
+  return scan
+}
+
+// 先放会话图，重复的磁盘图沿用会话元数据。
+function mergeImages(images) {
+  const seen = new Set()
+  return images.filter(image => {
+    const key = image.filePath ? path.resolve(image.filePath) : image.sha
+    if (!key || seen.has(key)) return false
+    seen.add(key)
+    return true
+  }).sort((a, b) => (b.ts || 0) - (a.ts || 0))
 }
 
 /**
@@ -110,14 +139,31 @@ export function createGalleryApi(options) {
   let cachedIndex = null
   let cachedAt = 0
   let building = null
+  let buildingForce = false
+  let sessionMapCache = { at: 0, map: null }
+  let mergedCache = { at: 0, key: '', value: null }
+
+  function invalidateDerivedCaches() {
+    sessionMapCache = { at: 0, map: null }
+    mergedCache = { at: 0, key: '', value: null }
+    scanCached.clear()
+  }
 
   async function index(force) {
     // 进程内缓存 60s（与磁盘 TTL 对齐）：一次悬停会打多个接口，命中内存就不再碰磁盘；
     // 过期后 readOrBuildIndex 先读几十字节的状态文件，签名没变就连索引都不解析。
     if (!force && cachedIndex && Date.now() - cachedAt < 60_000) return cachedIndex
-    if (building) return building
+    if (building) {
+      if (!force || buildingForce) return building
+      // 等普通读取让出写入权，多个等待者再通过 building 合并到同一次强制重建。
+      await building.catch(() => {})
+      return index(true)
+    }
+    buildingForce = Boolean(force)
     building = (async () => {
-      const next = await readOrBuildIndex({
+      // readOrBuildIndex 在磁盘 TTL 内会直接返回旧快照。
+      const load = force ? buildIndex : readOrBuildIndex
+      const next = await load({
         storeDir,
         attachmentsRoot,
         sessionsRoot,
@@ -127,9 +173,11 @@ export function createGalleryApi(options) {
       })
       cachedIndex = next
       cachedAt = Date.now()
+      invalidateDerivedCaches()
       return next
     })().finally(() => {
       building = null
+      buildingForce = false
     })
     return building
   }
@@ -224,18 +272,7 @@ export function createGalleryApi(options) {
         }))
     }
 
-    // 同一张图可能既是「会话里看过的」又是「磁盘上扫到的」：按路径去重，保留信息更全的那条
-    const seen = new Set()
-    const merged = [...sessionImages, ...files]
-      .filter(image => {
-        const key = image.filePath || image.sha
-        if (!key) return false
-        const normalized = path.resolve(key)
-        if (seen.has(normalized)) return false
-        seen.add(normalized)
-        return true
-      })
-      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    const merged = mergeImages([...sessionImages, ...files])
     return json({
       ok: true,
       workspace: {
@@ -252,7 +289,7 @@ export function createGalleryApi(options) {
     })
   }
 
-  async function thumb(url) {
+  async function thumb(url, request) {
     const width = normalizeWidth(url.searchParams.get('w'))
     const sha = url.searchParams.get('sha') || ''
     const filePath = url.searchParams.get('path') || ''
@@ -263,6 +300,7 @@ export function createGalleryApi(options) {
       if (!source) return json({ ok: false, message: '图片标识无效' }, 400)
       key = attachmentKey(sha)
     } else if (filePath) {
+      if (!IMAGE_EXTS.has(path.extname(filePath).toLowerCase())) return unsupportedImage()
       const indexValue = await index(false)
       if (!(await insideRealRoots(filePath, knownRoots(indexValue)))) return json({ ok: false, message: '路径不在任何工作区内' }, 403)
       let stat
@@ -271,69 +309,61 @@ export function createGalleryApi(options) {
       } catch (error) {
         return json({ ok: false, message: '文件不存在' }, 404)
       }
+      if (!stat.isFile()) return json({ ok: false, message: '不是普通文件' }, 404)
       source = filePath
       key = fileKey(filePath, Math.round(stat.mtimeMs))
     } else {
       return json({ ok: false, message: '需要 sha 或 path' }, 400)
     }
-    // 动图不降级：GIF 一旦过 sips 就变静帧，直接发原文件让浏览器自己动
-    if (path.extname(source).toLowerCase() === '.gif') return serveFile(source, IMAGE_CACHE)
+    const cacheControl = sha ? IMAGE_CACHE : PATH_CACHE
+    // GIF 保留动图，缩图失败时也回源。
+    if (path.extname(source).toLowerCase() === '.gif') return serveFile(source, cacheControl, request)
     const result = await ensureThumb({ source, key, width, storeDir })
-    if (!result) {
-      // sips 失败（svg / 权限 / 非图片）→ 回源文件，让浏览器自己处理
-      return serveFile(source, IMAGE_CACHE)
-    }
-    return serveFile(result.file, IMAGE_CACHE)
+    return serveFile(result?.file || source, cacheControl, request)
   }
-
-  const BLOCKED_TYPES = new Set(['.svg', '.svgz', '.html', '.htm', '.xhtml', '.js', '.mjs'])
 
   const MAX_SERVE_BYTES = 64 * 1048576
 
-  async function serveFile(file, cacheControl) {
+  async function serveFile(file, cacheControl, request) {
     const ext = path.extname(file).toLowerCase()
-    if (BLOCKED_TYPES.has(ext)) {
-      return json({ ok: false, message: '这类文件不在图库里直接返回（同源脚本风险）' }, 415)
-    }
-    let size = 0
+    if (ext && !IMAGE_EXTS.has(ext)) return unsupportedImage()
     try {
-      size = (await fsp.stat(file)).size
-    } catch (error) {
-      return json({ ok: false, message: '读不到这张图' }, 404)
-    }
-    // 一张 300MB 的 tif 能让进程把整份读进内存：先看体积再决定
-    if (size > MAX_SERVE_BYTES) {
-      return json({ ok: false, message: `图超过 ${Math.round(MAX_SERVE_BYTES / 1048576)}MB，不在浏览器里直接开` }, 413)
-    }
-    try {
+      const stat = await fsp.stat(file)
+      if (!stat.isFile()) return json({ ok: false, message: '不是普通文件' }, 404)
+      if (stat.size > MAX_SERVE_BYTES) {
+        return json({ ok: false, message: `图超过 ${MAX_SERVE_BYTES / 1048576}MB，不在浏览器里直接开` }, 413)
+      }
+      const headers = { 'cache-control': cacheControl, 'x-content-type-options': 'nosniff' }
+      if (cacheControl === PATH_CACHE) {
+        const etag = `"${Math.round(stat.mtimeMs)}-${stat.size}"`
+        headers.etag = etag
+        if (request?.headers?.get('if-none-match') === etag) return new Response(null, { status: 304, headers })
+      }
       const buffer = await fsp.readFile(file)
-      return new Response(buffer, {
-        headers: {
-          'content-type': mediaTypeFor(path.extname(file)),
-          'cache-control': cacheControl || 'no-store',
-          'content-length': String(buffer.length),
-        },
-      })
+      const mime = ext ? mediaTypeFor(ext) : attachmentMime(buffer)
+      if (!mime) return unsupportedImage()
+      headers['content-type'] = mime
+      headers['content-length'] = String(buffer.length)
+      return new Response(buffer, { headers })
     } catch (error) {
       return json({ ok: false, message: '读不到这张图' }, 404)
     }
   }
 
-  async function original(url) {
+  async function original(url, request) {
     const sha = url.searchParams.get('sha') || ''
     const filePath = url.searchParams.get('path') || ''
     if (sha) {
       const file = attachmentPath(attachmentsRoot, sha)
       if (!file) return json({ ok: false, message: '图片标识无效' }, 400)
-      return serveFile(file, IMAGE_CACHE)
+      return serveFile(file, IMAGE_CACHE, request)
     }
     if (!filePath) return json({ ok: false, message: '需要 sha 或 path' }, 400)
+    if (!IMAGE_EXTS.has(path.extname(filePath).toLowerCase())) return unsupportedImage()
     const indexValue = await index(false)
     if (!(await insideRealRoots(filePath, knownRoots(indexValue)))) return json({ ok: false, message: '路径不在任何工作区内' }, 403)
-    return serveFile(filePath, IMAGE_CACHE)
+    return serveFile(filePath, PATH_CACHE, request)
   }
-
-  let sessionMapCache = { at: 0, map: null }
 
   /** 会话 id → 工作区，用于「悬停某个会话行」时直取这个会话的图。 */
   function sessionMap(indexValue) {
@@ -377,8 +407,6 @@ export function createGalleryApi(options) {
     })
   }
 
-  let mergedCache = { at: 0, key: '', value: null }
-
   /** 跨项目的「全部图片」：会话图全量 + 最近 N 个工作区的磁盘图。 */
   async function imagesAcrossWorkspaces(url) {
     const limit = safeInt(url.searchParams.get('limit'), 600, 1, 2000)
@@ -389,12 +417,13 @@ export function createGalleryApi(options) {
     }
     const indexValue = await index(false)
     const ordered = indexValue.workspaces.slice().sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
+    const roots = knownRoots(indexValue)
     const out = []
     if (include !== 'files') {
       for (const workspace of ordered) {
         for (const image of workspace.images) {
           out.push({
-            ...imageDescriptorFromAttachment(image, knownRoots(indexValue)),
+            ...imageDescriptorFromAttachment(image, roots),
             source: 'session',
             workspaceName: workspace.name,
             workspacePath: workspace.path,
@@ -422,10 +451,10 @@ export function createGalleryApi(options) {
         }
       }
     }
-    out.sort((a, b) => (b.ts || 0) - (a.ts || 0))
-    const images = out.slice(0, limit)
-    mergedCache = { at: Date.now(), key: cacheKey, value: { images, total: out.length } }
-    return json({ ok: true, images, total: out.length })
+    const merged = mergeImages(out)
+    const value = { images: merged.slice(0, limit), total: merged.length }
+    mergedCache = { at: Date.now(), key: cacheKey, value }
+    return json({ ok: true, ...value })
   }
 
   /** 排障用：宿主注册表能不能对上索引里的工作区。 */
@@ -484,6 +513,7 @@ export function createGalleryApi(options) {
   async function reindex(request) {
     if (request.method !== 'POST') return json({ ok: false, message: '用 POST' }, 405)
     const indexValue = await index(true)
+    invalidateDerivedCaches()
     return json({ ok: true, stats: indexValue.stats, builtAt: indexValue.builtAt })
   }
 
@@ -502,8 +532,8 @@ export function createGalleryApi(options) {
       if (route === `${ROUTE_BASE}/workspace`) return await workspaceDetail(url)
       if (route === `${ROUTE_BASE}/images`) return await imagesAcrossWorkspaces(url)
       if (route === `${ROUTE_BASE}/session`) return await sessionDetail(url)
-      if (route === `${ROUTE_BASE}/thumb`) return await thumb(url)
-      if (route === `${ROUTE_BASE}/file`) return await original(url)
+      if (route === `${ROUTE_BASE}/thumb`) return await thumb(url, request)
+      if (route === `${ROUTE_BASE}/file`) return await original(url, request)
       if (route === `${ROUTE_BASE}/stats`) return await stats()
       if (route === `${ROUTE_BASE}/debug`) return await debugInfo()
       if (route === `${ROUTE_BASE}/usage`) return await usage(request, url)

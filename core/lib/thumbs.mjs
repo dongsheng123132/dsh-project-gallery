@@ -36,9 +36,9 @@ export function thumbsDir(storeDir) {
 async function fileStatOk(file) {
   try {
     const stat = await fsp.stat(file)
-    return stat.isFile() && stat.size > 0
+    return stat.isFile() && stat.size > 0 ? stat : null
   } catch (error) {
-    return false
+    return null
   }
 }
 
@@ -51,7 +51,15 @@ function safeKey(key) {
 /** 同一 target 的并发请求只跑一次缩图（并发的两个请求不再各起一个进程）。 */
 const inFlight = new Map()
 /** 缩不出来的文件记住结论，别每次都重试。 */
-const negatives = new Set()
+const negatives = new Map()
+const NEGATIVE_TTL = 300_000
+let tmpSeq = 0
+
+function rememberFailure(source, mtimeMs) {
+  negatives.delete(source)
+  negatives.set(source, { at: Date.now(), mtimeMs })
+  if (negatives.size > 2000) negatives.delete(negatives.keys().next().value)
+}
 
 /**
  * Windows 批量缩图队列。
@@ -101,7 +109,7 @@ async function drainWindowsQueue() {
     }
   }
   for (const item of batch) {
-    item.resolve(await fileStatOk(item.temporary))
+    item.resolve(Boolean(await fileStatOk(item.temporary)))
   }
   winRunning = false
   if (winQueue.length) void drainWindowsQueue()
@@ -111,52 +119,51 @@ async function drainWindowsQueue() {
 export async function ensureThumb({ source, key, width, storeDir }) {
   const dir = thumbsDir(storeDir)
   const target = path.join(dir, `${safeKey(key)}-${width}.jpg`)
-  if (await fileStatOk(target)) return { file: target, contentType: 'image/jpeg', cached: true }
-  if (negatives.has(source)) return null
-  if (!(await fileStatOk(source))) return null
   const running = inFlight.get(target)
   if (running) return running
-  if (path.extname(source).toLowerCase() === '.svg') return null // svg 不缩，直接发原图
-  await fsp.mkdir(dir, { recursive: true })
   const job = (async () => {
-  const temporary = `${target}.tmp-${process.pid}`
-  try {
-    if (process.platform === 'darwin') {
-      await run(SIPS, ['-Z', String(width), '-s', 'format', 'jpeg', '-s', 'formatOptions', '72', source, '--out', temporary], {
-        timeout: 20000,
-      })
-    } else if (process.platform === 'win32') {
-      // Windows 没有 sips：走批量队列（System.Drawing，不装第三方库）
-      const ok = await queueWindowsResize({ source, temporary, width })
-      if (!ok) throw new Error('windows resize failed')
-    } else {
-      // Linux 等：有 ImageMagick 就用，没有就让调用方回源图
-      await run('magick', [source, '-resize', `${width}x${width}>`, '-quality', '72', temporary], { timeout: 20000 })
-    }
-  } catch (error) {
-    // 缩不出来就记住（按源文件），别让每张 webp/坏图反复付一次进程启动
-    negatives.add(source)
+    if (await fileStatOk(target)) return { file: target, contentType: 'image/jpeg', cached: true }
+    if (path.extname(source).toLowerCase() === '.svg') return null
+    const stat = await fileStatOk(source)
+    if (!stat) return null
+    const failure = negatives.get(source)
+    if (failure && failure.mtimeMs === stat.mtimeMs && Date.now() - failure.at < NEGATIVE_TTL) return null
+    negatives.delete(source)
+    await fsp.mkdir(dir, { recursive: true })
+    const temporary = `${target}.tmp-${process.pid}-${++tmpSeq}`
     try {
-      await fsp.rm(temporary, { force: true })
-    } catch (cleanupError) {
-      /* 临时文件清不掉不影响结果 */
+      if (process.platform === 'darwin') {
+        await run(SIPS, ['-Z', String(width), '-s', 'format', 'jpeg', '-s', 'formatOptions', '72', source, '--out', temporary], {
+          timeout: 20000,
+        })
+      } else if (process.platform === 'win32') {
+        // Windows 没有 sips：走批量队列（System.Drawing，不装第三方库）
+        const ok = await queueWindowsResize({ source, temporary, width })
+        if (!ok) throw new Error('windows resize failed')
+      } else {
+        // Linux 等：有 ImageMagick 就用，没有就让调用方回源图
+        await run('magick', [source, '-resize', `${width}x${width}>`, '-quality', '72', temporary], { timeout: 20000 })
+      }
+      if (!(await fileStatOk(temporary))) throw new Error('缩略图为空')
+    } catch (error) {
+      rememberFailure(source, stat.mtimeMs)
+      await fsp.rm(temporary, { force: true }).catch(() => {})
+      return null
     }
-    return null
-  }
-  if (!(await fileStatOk(temporary))) return null
-  // 原子落位：先写临时文件再 rename，杀掉进程也不会留半张图被当成有效缓存
-  try {
-    await fsp.rename(temporary, target)
-  } catch (error) {
-    return null
-  }
-  return { file: target, contentType: 'image/jpeg', cached: false }
+    // 原子落位，避免把半张图当成有效缓存。
+    try {
+      await fsp.rename(temporary, target)
+    } catch (error) {
+      await fsp.rm(temporary, { force: true }).catch(() => {})
+      return null
+    }
+    return { file: target, contentType: 'image/jpeg', cached: false }
   })()
   inFlight.set(target, job)
   try {
     return await job
   } finally {
-    inFlight.delete(target)
+    if (inFlight.get(target) === job) inFlight.delete(target)
   }
 }
 
@@ -173,6 +180,7 @@ export function fileKey(file, mtime) {
 
 /** 清空缩略图缓存（设置里的「重建缓存」）。 */
 export async function clearThumbs(storeDir) {
+  negatives.clear()
   const dir = thumbsDir(storeDir)
   try {
     await fsp.rm(dir, { recursive: true, force: true })

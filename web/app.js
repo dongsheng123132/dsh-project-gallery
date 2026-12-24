@@ -11,9 +11,20 @@ const inRightTab = window.frameElement?.classList.contains('sg-pane-frame')
 const overlay = window.parent !== window && !inRightTab
 const MODE = params.get('mode') === 'dock' ? 'dock' : 'full'
 document.body.dataset.mode = MODE
+const densityKey = `dsh-project-gallery:density:${MODE}`
+
+function readDensity() {
+  try {
+    const value = localStorage.getItem(densityKey)
+    if (['sm', 'md', 'lg'].includes(value)) return value
+  } catch { /* 禁用本地存储时使用默认值 */ }
+  return 'md'
+}
 
 const state = {
   mode: MODE,
+  density: readDensity(),
+  total: 0,
   theme: params.get('theme') === 'light' ? 'light' : 'dark',
   scope: 'all', // all | recent | todo | workspace
   activePath: params.get('path') || '',
@@ -34,6 +45,9 @@ const state = {
   images: [],
   flat: [],
   index: -1,
+  showingOriginal: false,
+  loadingOriginal: false,
+  originalFailed: false,
   focusKey: params.get('focusKey') || '',
   loading: false,
 }
@@ -91,16 +105,38 @@ function ago(ts) {
   return Math.round(diff / 86400000) + ' 天前'
 }
 
-function thumbUrl(image, width = 320) {
-  if (image.source === 'file' || image.filePath) {
-    return `${API}/thumb?path=${encodeURIComponent(image.filePath)}&w=${width}`
+function imageUrl(image, width) {
+  const route = width ? 'thumb' : 'file'
+  const size = width ? `&w=${width}` : ''
+  if (image.filePath) {
+    const ts = image.ts || image.mtime
+    return `${API}/${route}?path=${encodeURIComponent(image.filePath)}${size}${ts ? '&v=' + encodeURIComponent(ts) : ''}`
   }
-  return `${API}/thumb?sha=${encodeURIComponent(image.sha || image.key)}&w=${width}`
+  return `${API}/${route}?sha=${encodeURIComponent(image.sha || image.key)}${size}`
+}
+
+function thumbUrl(image, width = 320) {
+  return imageUrl(image, width)
 }
 
 function fullUrl(image) {
-  if (image.source === 'file' || image.filePath) return `${API}/file?path=${encodeURIComponent(image.filePath)}`
-  return `${API}/file?sha=${encodeURIComponent(image.sha || image.key)}`
+  return imageUrl(image)
+}
+
+function tryAttachment(img, image, width) {
+  if (!image.filePath || !image.sha || img.dataset.fallbackTried) return false
+  img.dataset.fallbackTried = '1'
+  img.src = imageUrl({ sha: image.sha }, width)
+  return true
+}
+
+function bindThumbnail(img, image) {
+  const cell = img.closest('.cell')
+  img.onerror = () => {
+    const width = new URL(img.src).searchParams.get('w')
+    if (!tryAttachment(img, image, width)) cell?.classList.add('is-broken')
+  }
+  img.onload = () => cell?.classList.remove('is-broken')
 }
 
 let toastTimer = null
@@ -163,6 +199,7 @@ async function loadDimension() {
   state.error = ''
   state.workspace = state.session = null
   state.images = []
+  state.total = 0
   $gridWrap.scrollTop = 0
   renderGrid()
   try {
@@ -184,6 +221,7 @@ async function loadDimension() {
     state.workspace = data.workspace || null
     if (state.dimension === 'session' && data.workspace?.path) state.activePath = data.workspace.path
     state.images = data.images || []
+    state.total = Number(data.total) || 0
   } catch (error) {
     if (id === requestId) state.error = `图片加载失败（${error.message}）`
   } finally {
@@ -307,11 +345,46 @@ function syncDimensionUI() {
   })
 }
 
+function syncDensity() {
+  document.body.dataset.density = state.density
+  for (const button of el('seg-density').querySelectorAll('button')) {
+    const selected = button.dataset.density === state.density
+    button.classList.toggle('is-on', selected)
+    button.setAttribute('aria-pressed', String(selected))
+  }
+}
+
+function changeDensity(density) {
+  if (state.density === density) return
+  const viewport = $gridWrap.getBoundingClientRect()
+  const anchor = Array.from($gridWrap.querySelectorAll('.cell')).find(cell => {
+    const rect = cell.getBoundingClientRect()
+    return rect.bottom > viewport.top && rect.top < viewport.bottom
+  })
+  const offset = anchor && anchor.getBoundingClientRect().top - viewport.top
+  state.density = density
+  syncDensity()
+  try { localStorage.setItem(densityKey, density) } catch { /* 只在本页生效 */ }
+  if (density === 'lg') {
+    for (const img of $gridWrap.querySelectorAll('.cell img')) {
+      const url = new URL(img.src)
+      if (url.searchParams.get('w') !== '320') continue
+      url.searchParams.set('w', '640')
+      img.src = url.href
+    }
+  }
+  if (anchor) {
+    const delta = anchor.getBoundingClientRect().top - $gridWrap.getBoundingClientRect().top - offset
+    $gridWrap.scrollTop += delta
+  }
+}
+
 function renderToolbar() {
   syncDimensionUI()
   el('compact-scope').hidden = state.dimension !== 'all'
   el('compact-scope').value = state.scope
   const board = state.dimension === 'all' && state.view === 'board'
+  el('seg-density').hidden = board
   el('seg').hidden = board || state.dimension === 'session'
   el('search').placeholder = board ? '搜项目名或路径' : '搜图片、会话或项目'
   for (const button of document.querySelectorAll('[data-scope], .rail-item, [data-kind]')) {
@@ -324,7 +397,10 @@ function renderToolbar() {
     button.setAttribute('aria-pressed', String(button.classList.contains('is-on')))
   }
   renderProgress(null)
-  const count = board ? `${state.projects.length} 个项目` : `${state.flat.length} 张`
+  const truncated = state.dimension === 'all' && state.scope === 'all' && state.kind === 'all' &&
+    !state.query && state.total > state.images.length
+  const count = board ? `${state.projects.length} 个项目`
+    : truncated ? `已载 ${state.flat.length} / 共 ${state.total} 张` : `${state.flat.length} 张`
   $toolbarChips.innerHTML = `<span class="chip">${state.loading ? '载入中…' : count}</span>`
   $toolbarTitle.textContent = state.dimension === 'session' ? '本次对话' : state.dimension === 'workspace' ? '当前项目'
     : state.scope === 'recent' ? '最近 7 天' : state.scope === 'todo' ? '有未完成待办' : board ? '全部项目' : '全部图片'
@@ -408,6 +484,7 @@ function renderBoard() {
         ${total ? `<span class="board-progress"><i style="width:${Math.round((done / total) * 100)}%"></i></span><span class="board-todo">待办 ${done}/${total}</span>` : ''}
       </span>
       <span class="board-thumbs">${thumbs}</span>`
+    row.querySelectorAll('img').forEach((img, index) => bindThumbnail(img, workspace.thumbs[index]))
     row.addEventListener('click', () => {
       if (!workspace.path) return
       navigate('workspace', 'workspace', workspace.path)
@@ -475,7 +552,7 @@ function renderGrid() {
           const kindClass = image.source === 'file' ? 'file' : ''
           const badge = image.name || (image.filePath ? image.filePath.split('/').pop() : '')
           return `<button class="cell" data-index="${position++}" title="${escapeHtml(badge || image.sessionTitle || '查看图片')}">
-            <img loading="lazy" src="${thumbUrl(image, 320)}" alt="${escapeHtml(badge)}" />
+            <img loading="lazy" src="${thumbUrl(image, state.density === 'lg' ? 640 : 320)}" alt="${escapeHtml(badge)}" />
             <span class="cell-kind ${kindClass}"></span>
             <span class="cell-badge">${escapeHtml(badge)}</span>
           </button>`
@@ -490,17 +567,234 @@ function renderGrid() {
   wrap.insertAdjacentHTML('beforeend', html)
 
   wrap.querySelectorAll('.cell').forEach(cell => {
+    bindThumbnail(cell.querySelector('img'), state.flat[cell.dataset.index])
     cell.addEventListener('click', () => openLightbox(Number(cell.dataset.index)))
   })
 }
 
 /* ---------------- 灯箱 ---------------- */
 
+const stage = el('lb-stage')
+const viewport = el('lb-viewport')
+const img = el('lb-img')
+let lightboxToken = 0
+const zoom = {
+  scale: 1, tx: 0, ty: 0, mode: 'fit',
+  pointerId: null, startX: 0, startY: 0, startTx: 0, startTy: 0,
+  moved: false, suppressClick: false,
+}
+
+function zoomMetrics() {
+  if (!img.complete || !img.naturalWidth || !viewport.clientWidth || !viewport.clientHeight) return null
+  const image = state.flat[state.index]
+  // offsetWidth / offsetHeight 始终是变换前的适应窗口尺寸。
+  const baseW = img.offsetWidth
+  const baseH = img.offsetHeight
+  if (!baseW || !baseH) return null
+  const width = Number(image?.width)
+  const origW = !state.showingOriginal && Number.isSafeInteger(width) && width > 0 ? width : img.naturalWidth
+  const fitRatio = baseW / origW
+  const oneToOneScale = origW / baseW
+  // 常规放大封顶 64 倍，超大图在极窄视口下至少允许到原始尺寸。
+  const maxScale = Math.max(oneToOneScale, Math.min(64, Math.max(8, oneToOneScale * 2)))
+  return { baseW, baseH, fitRatio, oneToOneScale, maxScale }
+}
+
+function updateZoom(metrics = zoomMetrics()) {
+  if (!metrics) {
+    for (const button of el('lb-zoom').querySelectorAll('button')) button.disabled = true
+    el('lb-zoom-pct').textContent = '适应'
+    el('lb-zoom-actual').setAttribute('aria-pressed', 'false')
+    stage.classList.remove('is-zoomed')
+    img.style.transform = ''
+    return
+  }
+  const { baseW, baseH, fitRatio, oneToOneScale, maxScale } = metrics
+  // 磁盘图可能没有尺寸元数据。原图就绪或视口变化后重新对齐 1:1。
+  const actual = zoom.mode === 'actual'
+  zoom.scale = actual ? Math.max(1, oneToOneScale) : Math.min(maxScale, zoom.scale)
+  const maxX = Math.max(0, (baseW * zoom.scale - viewport.clientWidth) / 2)
+  const maxY = Math.max(0, (baseH * zoom.scale - viewport.clientHeight) / 2)
+  zoom.tx = Math.max(-maxX, Math.min(maxX, zoom.tx))
+  zoom.ty = Math.max(-maxY, Math.min(maxY, zoom.ty))
+  const enlarged = zoom.scale > 1.005
+  img.style.transform = `translate(${zoom.tx}px, ${zoom.ty}px) scale(${zoom.scale})`
+  stage.classList.toggle('is-zoomed', enlarged)
+  el('lb-zoom-pct').disabled = false
+  el('lb-zoom-pct').textContent = enlarged || actual ? `${Math.round(fitRatio * zoom.scale * 100)}%` : '适应'
+  el('lb-zoom-out').disabled = !enlarged
+  el('lb-zoom-in').disabled = zoom.scale >= maxScale
+  el('lb-zoom-actual').disabled = false
+  el('lb-zoom-actual').setAttribute('aria-pressed', String(actual && zoom.scale === oneToOneScale))
+}
+
+function finishPan(event) {
+  const id = zoom.pointerId
+  if (id === null || (event?.pointerId != null && event.pointerId !== id)) return
+  zoom.pointerId = null
+  zoom.moved = false
+  stage.classList.remove('is-dragging')
+  if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id)
+}
+
+function resetZoom() {
+  finishPan()
+  img.style.maxWidth = ''
+  Object.assign(zoom, { scale: 1, tx: 0, ty: 0, mode: 'fit', suppressClick: false })
+  updateZoom()
+}
+
+function zoomTo(value, point, mode = 'custom') {
+  const metrics = zoomMetrics()
+  if (!metrics) return
+  const scale = Math.min(metrics.maxScale, value)
+  if (!Number.isFinite(scale)) return
+  if (scale <= 1.005 && mode !== 'actual') return resetZoom()
+  const rect = viewport.getBoundingClientRect()
+  const px = point ? point.clientX - rect.left - rect.width / 2 : 0
+  const py = point ? point.clientY - rect.top - rect.height / 2 : 0
+  // 固定指针下的图像坐标，放大后再约束边缘。
+  const ratio = scale / zoom.scale
+  zoom.tx = px - (px - zoom.tx) * ratio
+  zoom.ty = py - (py - zoom.ty) * ratio
+  zoom.scale = scale
+  zoom.mode = mode
+  updateZoom(metrics)
+  maybeUpgrade(metrics)
+}
+
+function toggleActual(point) {
+  const metrics = zoomMetrics()
+  if (!metrics) return
+  if (zoom.mode === 'actual' || (point && zoom.scale > 1.005)) return resetZoom()
+  if (point && metrics.oneToOneScale <= 1.05) return zoomTo(2, point)
+  zoomTo(Math.max(1, metrics.oneToOneScale), point, 'actual')
+}
+
+function maybeUpgrade(metrics = zoomMetrics()) {
+  if (!metrics || state.showingOriginal || state.loadingOriginal || state.originalFailed) return
+  if (zoom.mode === 'actual' || (zoom.scale > 1.005 && metrics.baseW * zoom.scale > img.naturalWidth * 1.15)) loadOriginal()
+}
+
+function loadOriginal(manual = false) {
+  const image = state.flat[state.index]
+  if (!image || state.loadingOriginal) return
+  const token = lightboxToken
+  const button = el('lb-actions').querySelector('[data-action="toggle-original"]')
+  state.loadingOriginal = true
+  button.disabled = true
+  if (manual) button.textContent = '载入中…'
+  const probe = new Image()
+  probe.onerror = () => {
+    if (token !== lightboxToken || tryAttachment(probe, image)) return
+    state.loadingOriginal = false
+    state.originalFailed = true
+    button.disabled = false
+    button.textContent = '重试原图'
+  }
+  probe.onload = () => {
+    if (token !== lightboxToken) return
+    state.loadingOriginal = false
+    state.originalFailed = false
+    state.showingOriginal = true
+    button.disabled = false
+    button.textContent = '看中图'
+    // 大屏可容纳超过 1280px 的图片。升级时保持变换前的基准宽度，避免视野跳动。
+    if (zoom.scale > 1.005 && img.naturalWidth && probe.naturalWidth > img.naturalWidth) {
+      img.style.maxWidth = `min(100%, ${img.naturalWidth}px)`
+    }
+    img.onerror = null
+    if (probe.dataset.fallbackTried) img.dataset.fallbackTried = '1'
+    else delete img.dataset.fallbackTried
+    img.src = probe.src
+  }
+  probe.src = fullUrl(image)
+}
+
+function showMedium(image) {
+  const token = ++lightboxToken
+  state.showingOriginal = state.loadingOriginal = state.originalFailed = false
+  delete img.dataset.fallbackTried
+  img.onload = () => {
+    if (token !== lightboxToken) return
+    updateZoom()
+    maybeUpgrade()
+  }
+  img.onerror = () => {
+    if (token !== lightboxToken || tryAttachment(img, image, 1280)) return
+    resetZoom()
+    $gridWrap.querySelector(`.cell[data-index="${state.index}"]`)?.classList.add('is-broken')
+    toast('预览加载失败，可尝试查看原图')
+  }
+  img.alt = image.name || ''
+  img.src = thumbUrl(image, 1280)
+  updateZoom(null)
+}
+
+function setInfoOpen(open) {
+  el('lb').classList.toggle('is-info-open', open)
+  el('lb-info-toggle').setAttribute('aria-expanded', String(open))
+}
+
+function bindZoom() {
+  const controls = el('lb-zoom')
+  for (const type of ['pointerdown', 'click', 'dblclick']) {
+    controls.addEventListener(type, event => event.stopPropagation())
+  }
+  el('lb-zoom-in').addEventListener('click', () => zoomTo(zoom.scale * 1.25))
+  el('lb-zoom-out').addEventListener('click', () => zoomTo(zoom.scale / 1.25))
+  el('lb-zoom-pct').addEventListener('click', resetZoom)
+  el('lb-zoom-actual').addEventListener('click', () => toggleActual())
+  el('lb-info-toggle').addEventListener('click', () => setInfoOpen(!el('lb').classList.contains('is-info-open')))
+
+  stage.addEventListener('wheel', event => {
+    event.preventDefault()
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1
+    const delta = event.deltaY * unit
+    zoomTo(zoom.scale * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.002)), event)
+  }, { passive: false })
+  stage.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || zoom.pointerId !== null || controls.contains(event.target)) return
+    zoom.suppressClick = false
+    if (zoom.scale <= 1.005) return
+    Object.assign(zoom, {
+      pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+      startTx: zoom.tx, startTy: zoom.ty, moved: false,
+    })
+    try { stage.setPointerCapture(event.pointerId) } catch { /* 合成事件没有活动指针 */ }
+    stage.classList.add('is-dragging')
+  })
+  stage.addEventListener('pointermove', event => {
+    if (event.pointerId !== zoom.pointerId) return
+    const dx = event.clientX - zoom.startX
+    const dy = event.clientY - zoom.startY
+    if (!zoom.moved && Math.hypot(dx, dy) <= 4) return
+    zoom.moved = zoom.suppressClick = true
+    zoom.tx = zoom.startTx + dx
+    zoom.ty = zoom.startTy + dy
+    updateZoom()
+  })
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) stage.addEventListener(type, finishPan)
+  window.addEventListener('blur', finishPan)
+  stage.addEventListener('click', event => {
+    if ((event.target === stage || event.target === viewport) && zoom.scale <= 1.005 && !zoom.suppressClick) closeLightbox()
+  })
+  stage.addEventListener('dblclick', event => {
+    if (!controls.contains(event.target) && !zoom.suppressClick) toggleActual(event)
+  })
+  new ResizeObserver(() => {
+    if (el('lb').hidden) return
+    updateZoom()
+    maybeUpgrade()
+  }).observe(viewport)
+}
+
 function openLightbox(index) {
   if (!state.flat[index]) return
   const target = state.flat[index]
   track('open-lightbox', target && target.workspacePath ? target.workspacePath : state.activePath)
   state.index = index
+  resetZoom()
   const lightbox = el('lb')
   el('app').inert = true
   lightbox.hidden = false
@@ -510,6 +804,11 @@ function openLightbox(index) {
 }
 
 function closeLightbox() {
+  lightboxToken++
+  resetZoom()
+  setInfoOpen(false)
+  img.onload = img.onerror = null
+  img.removeAttribute('src')
   el('lb').hidden = true
   el('app').inert = false
   const cell = $gridWrap.querySelector(`.cell[data-index="${state.index}"]`)
@@ -529,6 +828,7 @@ function stepLightbox(delta) {
 }
 
 function renderLightbox() {
+  resetZoom()
   const image = state.flat[state.index]
   if (!image) return
   const workspaceName = state.workspace?.name || image.workspaceName || ''
@@ -539,21 +839,13 @@ function renderLightbox() {
   el('lb-prev').disabled = state.index <= 0
   el('lb-next').disabled = state.index >= state.flat.length - 1
 
-  // 显示用 1600 的中图：sips 生成的 JPEG 体积只有原图零头，解码也快，
-  // 这就是 voidImageViewer 的纪律——「够看的分辨率」而不是「原图」。
-  // 想看原图像素时点「原图」按钮（按需再拉，不阻塞首屏）。
-  const img = el('lb-img')
-  const medium = thumbUrl(image, 1600)
-  img.onerror = () => toast('预览加载失败，可尝试查看原图')
-  img.src = medium
-  img.alt = image.name || ''
-  state.showingOriginal = false
+  showMedium(image)
   // 预取左右各一张中图，翻页不等
   for (const offset of [1, -1]) {
     const neighbour = state.flat[state.index + offset]
     if (neighbour) {
       const probe = new Image()
-      probe.src = thumbUrl(neighbour, 1600)
+      probe.src = thumbUrl(neighbour, 1280)
     }
   }
   document.querySelector('.lb-info').scrollTop = 0
@@ -589,6 +881,7 @@ function renderLightbox() {
     .map(item => `<img src="${thumbUrl(item.candidate, 320)}" data-index="${item.position}" class="${item.position === state.index ? 'is-on' : ''}" alt="" title="${escapeHtml(item.candidate.name || '')}" />`)
     .join('')
   for (const node of el('lb-strip').querySelectorAll('img')) {
+    bindThumbnail(node, state.flat[node.dataset.index])
     node.addEventListener('click', () => {
       state.index = Number(node.dataset.index)
       renderLightbox()
@@ -610,27 +903,12 @@ function renderLightbox() {
         postToHost({ type: 'dsh-gallery:open-session', sessionId: image.sessionId })
       }
       if (action === 'toggle-original') {
-        const original = fullUrl(image)
-        if (!state.showingOriginal) {
-          button.disabled = true
-          button.textContent = '载入中…'
-          const probe = new Image()
-          probe.onload = () => {
-            if (!button.isConnected || state.index < 0) return
-            button.disabled = false
-            el('lb-img').src = original
-            state.showingOriginal = true
-            button.textContent = '看中图'
-          }
-          probe.onerror = () => {
-            button.disabled = false
-            button.textContent = '重试原图'
-          }
-          probe.src = original
-        } else {
-          el('lb-img').src = medium
-          state.showingOriginal = false
+        if (state.showingOriginal) {
+          resetZoom()
+          showMedium(image)
           button.textContent = '看原图'
+        } else {
+          loadOriginal(true)
         }
         return
       }
@@ -649,6 +927,10 @@ function renderLightbox() {
 /* ---------------- 交互 ---------------- */
 
 function bind() {
+  syncDensity()
+  for (const button of el('seg-density').querySelectorAll('button')) {
+    button.addEventListener('click', () => changeDensity(button.dataset.density))
+  }
   el('compact-scope').addEventListener('change', event => navigate('all', event.target.value))
   for (const button of $railScope.querySelectorAll('.rail-scope-item')) {
     button.addEventListener('click', () => {
@@ -699,9 +981,7 @@ function bind() {
   el('lb-close').addEventListener('click', closeLightbox)
   el('lb-prev').addEventListener('click', () => stepLightbox(-1))
   el('lb-next').addEventListener('click', () => stepLightbox(1))
-  el('lb-stage').addEventListener('click', event => {
-    if (event.target === el('lb-stage')) closeLightbox()
-  })
+  bindZoom()
 
   document.addEventListener('keydown', event => {
     if (event.isComposing) return
@@ -722,13 +1002,26 @@ function bind() {
       return
     }
     if (el('lb').hidden) return
-    if (event.key === 'Escape') closeLightbox()
-    if (event.key === 'ArrowLeft') stepLightbox(-1)
-    if (event.key === 'ArrowRight') stepLightbox(1)
+    if (event.target.matches?.('input, textarea, select') || event.target.isContentEditable) return
+    // 带 ⌘/Ctrl/⌥ 的组合键留给浏览器与宿主（页面缩放、切标签、前进后退），不要抢。
+    if (event.metaKey || event.ctrlKey || event.altKey) return
+    switch (event.key) {
+      case 'Escape': closeLightbox(); break
+      case 'ArrowLeft': stepLightbox(-1); break
+      case 'ArrowRight': stepLightbox(1); break
+      case 'Home': stepLightbox(-state.index); break
+      case 'End': stepLightbox(state.flat.length - 1 - state.index); break
+      case '+': case '=': zoomTo(zoom.scale * 1.25); break
+      case '-': case '_': zoomTo(zoom.scale / 1.25); break
+      case '0': resetZoom(); break
+      case '1': toggleActual(); break
+      default: return
+    }
+    event.preventDefault()
   })
 
   window.addEventListener('message', event => {
-    if (event.origin !== location.origin) return
+    if (event.origin !== location.origin || event.source !== window.parent) return
     const message = event.data || {}
     if (message.type === 'dsh-gallery:theme' && (message.scheme === 'dark' || message.scheme === 'light')) {
       state.theme = message.scheme
