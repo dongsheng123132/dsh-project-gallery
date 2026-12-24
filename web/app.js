@@ -7,6 +7,8 @@
 const API = '/session-gallery/api'
 
 const params = new URLSearchParams(location.search)
+const inRightTab = window.frameElement?.classList.contains('sg-pane-frame')
+const overlay = window.parent !== window && !inRightTab
 const MODE = params.get('mode') === 'dock' ? 'dock' : 'full'
 document.body.dataset.mode = MODE
 
@@ -148,97 +150,84 @@ async function loadSummary() {
   state.workspaces = (data.workspaces || []).slice().sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
   renderRail()
   renderRailFoot(data)
-  if (MODE === 'full') {
-    const first = state.workspaces.find(workspace => !workspace.noisy && workspace.imageCount > 0)
-    if (!state.activePath && first) {
-      // 默认停在「全部图片」，不抢占用户选择
-    }
-  }
 }
 
-async function loadScopeImages() {
-  state.loading = true
-  renderGrid()
-  try {
-    const query = new URLSearchParams({ limit: '600' })
-    if (state.kind === 'session') query.set('include', 'session')
-    if (state.kind === 'file') query.set('include', 'files')
-    if (state.activeSession) query.set('session', state.activeSession)
-    const data = await fetchJson(`${API}/images?${query.toString()}`)
-    state.images = data.images || []
-    state.flat = state.images
-  } finally {
-    state.loading = false
-    renderGrid()
-    renderToolbar()
-  }
-}
+let requestId = 0
+let refreshing = false
 
-async function loadWorkspace(targetPath) {
-  state.loading = true
-  if (targetPath !== state.activePath) track('focus-workspace', targetPath)
-  state.activePath = targetPath
-  renderGrid()
-  try {
-    const query = new URLSearchParams({ path: targetPath, limit: '400' })
-    if (state.activeSession) {
-      query.set('session', state.activeSession)
-      query.set('files', '0')
-    }
-    const data = await fetchJson(`${API}/workspace?${query.toString()}`)
-    state.workspace = data.workspace
-    state.images = (data.images || []).filter(image => (state.kind === 'all' ? true : image.source === state.kind))
-    state.flat = state.images
-  } catch (error) {
-    state.workspace = null
-    state.images = []
-    toast('这个工作区还没有图片记录')
-  } finally {
-    state.loading = false
-    renderGrid()
-    renderToolbar()
-  }
-}
-
-/** 按当前维度加载：本次对话 → 当前项目 → 全部项目（拿不到上下文就退到下一级）。 */
 async function loadDimension() {
-  if (state.dimension === 'session' && state.activeSession) return loadSessionView(state.activeSession)
-  if (state.dimension === 'workspace' && state.activePath) return loadWorkspace(state.activePath)
-  state.dimension = 'all'
-  return loadScopeImages()
-}
-
-async function loadSessionView(sessionId) {
+  const id = ++requestId
+  if (!el('lb').hidden) closeLightbox()
   state.loading = true
+  $gridWrap.setAttribute('aria-busy', 'true')
+  state.error = ''
+  state.workspace = state.session = null
+  state.images = []
+  $gridWrap.scrollTop = 0
   renderGrid()
   try {
-    const data = await fetchJson(`${API}/session?id=${encodeURIComponent(sessionId)}`)
+    if (state.dimension === 'all' && state.view === 'board') return
+    const query = new URLSearchParams({ limit: '600' })
+    let route = 'images'
+    if (state.dimension === 'session') {
+      route = 'session'
+      query.set('id', state.activeSession)
+    } else if (state.dimension === 'workspace') {
+      route = 'workspace'
+      query.set('path', state.activePath)
+    } else if (state.kind !== 'all' && state.view === 'grid') {
+      query.set('include', state.kind === 'file' ? 'files' : 'session')
+    }
+    const data = await fetchJson(`${API}/${route}?${query}`)
+    if (id !== requestId) return
     state.session = data.session || null
-    if (data.workspace && data.workspace.path) state.activePath = data.workspace.path
-    state.workspace = null
-    state.images = (data.images || []).filter(image => (state.kind === 'all' ? true : image.source === state.kind))
-    state.flat = state.images
+    state.workspace = data.workspace || null
+    if (state.dimension === 'session' && data.workspace?.path) state.activePath = data.workspace.path
+    state.images = data.images || []
   } catch (error) {
-    // 会话可能已经被清理：退回「全部项目」，不要卡在空页
-    state.dimension = 'all'
-    toast('没找到这次对话的图片，先看全部项目')
-    return loadScopeImages()
+    if (id === requestId) state.error = `图片加载失败（${error.message}）`
   } finally {
-    state.loading = false
-    renderGrid()
-    renderToolbar()
+    if (id === requestId) {
+      state.loading = false
+      $gridWrap.setAttribute('aria-busy', 'false')
+      renderGrid()
+    }
   }
+}
+
+function navigate(dimension, scope = 'all', path = state.activePath) {
+  if (path !== state.activePath) track('focus-workspace', path)
+  if (state.dimension === 'all' && state.view === 'board' && dimension !== 'all') state.query = el('search').value = ''
+  state.activePath = path
+  state.dimension = dimension
+  state.scope = scope
+  if (dimension === 'session') state.kind = 'all'
+  loadDimension()
 }
 
 async function refreshAll(force) {
-  if (force) {
-    track('rebuild-index', '')
-    toast('正在重建索引…')
-    await fetchJson(`${API}/reindex`, { method: 'POST' }).catch(() => null)
+  if (refreshing) return
+  refreshing = true
+  el('refresh').disabled = true
+  try {
+    if (force) {
+      track('rebuild-index', '')
+      toast('正在重建索引…')
+      await fetchJson(`${API}/reindex`, { method: 'POST' })
+    }
+    await loadSummary()
+    await loadDimension()
+    if (force && !state.error) toast('索引已更新')
+  } catch (error) {
+    if (force) toast(`刷新失败（${error.message}），请重试`)
+    else {
+      state.error = `相册加载失败（${error.message}）`
+      renderGrid()
+    }
+  } finally {
+    refreshing = false
+    el('refresh').disabled = false
   }
-  await loadSummary()
-  await loadDimension()
-  if (force) toast('索引已更新')
 }
 
 /* ---------------- 渲染：侧栏 ---------------- */
@@ -260,10 +249,7 @@ function renderRail() {
   $railList.innerHTML = rows.join('') || '<div class="rail-foot">还没有任何图片记录</div>'
   for (const button of $railList.querySelectorAll('.rail-item')) {
     button.addEventListener('click', () => {
-      state.scope = 'workspace'
-      state.activeSession = ''
-      renderRail()
-      loadWorkspace(button.dataset.path)
+      navigate('workspace', 'workspace', button.dataset.path)
     })
   }
   const total = state.workspaces.reduce((sum, workspace) => sum + (workspace.imageCount || 0), 0)
@@ -323,10 +309,30 @@ function syncDimensionUI() {
 
 function renderToolbar() {
   syncDimensionUI()
+  el('compact-scope').hidden = state.dimension !== 'all'
+  el('compact-scope').value = state.scope
+  const board = state.dimension === 'all' && state.view === 'board'
+  el('seg').hidden = board || state.dimension === 'session'
+  el('search').placeholder = board ? '搜项目名或路径' : '搜图片、会话或项目'
+  for (const button of document.querySelectorAll('[data-scope], .rail-item, [data-kind]')) {
+    const active = button.dataset.kind ? button.dataset.kind === state.kind
+      : button.dataset.path ? state.dimension === 'workspace' && button.dataset.path === state.activePath
+      : state.dimension === 'all' && button.dataset.scope === state.scope
+    button.classList.toggle('is-on', active)
+  }
+  for (const button of document.querySelectorAll('.seg-item, .rail-item, .rail-scope-item')) {
+    button.setAttribute('aria-pressed', String(button.classList.contains('is-on')))
+  }
+  renderProgress(null)
+  const count = board ? `${state.projects.length} 个项目` : `${state.flat.length} 张`
+  $toolbarChips.innerHTML = `<span class="chip">${state.loading ? '载入中…' : count}</span>`
+  $toolbarTitle.textContent = state.dimension === 'session' ? '本次对话' : state.dimension === 'workspace' ? '当前项目'
+    : state.scope === 'recent' ? '最近 7 天' : state.scope === 'todo' ? '有未完成待办' : board ? '全部项目' : '全部图片'
+  document.title = `${$toolbarTitle.textContent} · 项目相册`
   if (state.dimension === 'session' && state.session) {
     const session = state.session
     $toolbarTitle.textContent = session.title || '本次对话'
-    const chips = [`<span class="chip">${state.images.length} 张</span>`]
+    const chips = [`<span class="chip">${state.flat.length} 张</span>`]
     if (session.todos) chips.push(`<span class="chip">待办 ${session.todos.done}/${session.todos.total}</span>`)
     const tools = session.toolStats || {}
     if (tools.edit) chips.push(`<span class="chip">改文件 ${tools.edit}</span>`)
@@ -339,10 +345,10 @@ function renderToolbar() {
   }
   if (state.dimension === 'workspace' && state.activePath && state.workspace) {
     const workspace = state.workspace
-    $toolbarTitle.textContent = state.activeSession ? '本次会话的图片' : workspace.name
-    const chips = []
-    chips.push(`<span class="chip">${workspace.sessionImageCount || 0} 张会话图</span>`)
-    chips.push(`<span class="chip">${workspace.fileImageCount || 0} 张磁盘图</span>`)
+    $toolbarTitle.textContent = workspace.name
+    const files = state.flat.filter(image => image.source === 'file').length
+    const chips = [`<span class="chip">${count}</span>`]
+    if (files && files < state.flat.length) chips.push(`<span class="chip">会话 ${state.flat.length - files} · 目录 ${files}</span>`)
     if (workspace.todos) chips.push(`<span class="chip">待办 ${workspace.todos.done}/${workspace.todos.total}</span>`)
     renderProgress(workspace.todos)
     const tools = workspace.toolStats || {}
@@ -353,18 +359,13 @@ function renderToolbar() {
     document.title = `${workspace.name} · 项目相册`
     return
   }
-  renderProgress(null)
-  $toolbarTitle.textContent = state.scope === 'recent' ? '最近 7 天' : state.scope === 'todo' ? '有未完成待办' : '全部图片'
-  const total = state.images.length
-  $toolbarChips.innerHTML = `<span class="chip">${total} 张</span>` + (state.loading ? '<span class="chip">载入中…</span>' : '')
-  document.title = '项目相册 · 会话图片与进展'
 }
 
 /* ---------------- 渲染：图墙 ---------------- */
 
 function matchesQuery(image) {
   if (!state.query) return true
-  const haystack = `${image.name || ''} ${image.sessionTitle || ''} ${image.prompt || ''} ${image.filePath || ''}`.toLowerCase()
+  const haystack = `${image.workspaceName || state.workspace?.name || ''} ${image.name || ''} ${image.sessionTitle || ''} ${image.prompt || ''} ${image.filePath || ''}`.toLowerCase()
   return haystack.includes(state.query.toLowerCase())
 }
 
@@ -372,19 +373,9 @@ function matchesQuery(image) {
 function renderBoard() {
   const wrap = $gridWrap
   const empty = el('empty')
-  wrap.querySelectorAll('.day-group').forEach(node => node.remove())
-  wrap.querySelectorAll('.board').forEach(node => node.remove())
 
-  const projects = state.workspaces
-    .filter(workspace => workspace.imageCount > 0)
-    .slice()
-    .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
-
-  if (!projects.length) {
-    empty.hidden = false
-    empty.innerHTML = '<p><b>还没有项目图片</b></p><p>在任意项目里让 AI 看/生成一张图，这里就会出现一行。</p>'
-    return
-  }
+  const projects = state.projects
+  if (!projects.length) return showEmpty()
   empty.hidden = true
 
   const board = document.createElement('div')
@@ -419,34 +410,52 @@ function renderBoard() {
       <span class="board-thumbs">${thumbs}</span>`
     row.addEventListener('click', () => {
       if (!workspace.path) return
-      state.dimension = 'workspace'
-      state.activePath = workspace.path
-      syncDimensionUI()
-      loadWorkspace(workspace.path)
+      navigate('workspace', 'workspace', workspace.path)
     })
     board.append(row)
   }
   wrap.prepend(board)
 }
 
+function showEmpty() {
+  const empty = el('empty')
+  empty.hidden = false
+  const filtered = state.query || (state.dimension === 'all' && state.scope !== 'all') || (!el('seg').hidden && state.kind !== 'all')
+  const message = state.error || (filtered ? '没有匹配的结果' : state.dimension === 'session' ? '这次对话还没有图片' : '还没有可展示的图片')
+  empty.innerHTML = `<p><b>${escapeHtml(message)}</b></p><button class="reset"></button>`
+  const button = empty.querySelector('button')
+  button.textContent = state.error ? '重新加载' : filtered ? '清除筛选' : state.dimension === 'all' ? '刷新相册' : '查看全部项目'
+  button.onclick = () => {
+    if (state.error) return refreshAll(false)
+    if (!filtered) return state.dimension === 'all' ? refreshAll(true) : navigate('all')
+    state.query = el('search').value = ''
+    state.kind = 'all'
+    navigate(state.dimension)
+  }
+}
+
 function renderGrid() {
   const wrap = $gridWrap
   const empty = el('empty')
-  if (state.dimension === 'all' && state.view === 'board') return renderBoard()
-  const images = state.images.filter(matchesQuery)
-
-  if (!images.length) {
-    wrap.querySelectorAll('.day-group').forEach(node => node.remove())
+  wrap.querySelectorAll('.day-group, .board').forEach(node => node.remove())
+  const board = state.dimension === 'all' && state.view === 'board'
+  const pending = new Set(state.workspaces.filter(w => w.todos && w.todos.done < w.todos.total).map(w => w.path))
+  const cutoff = Date.now() - 7 * 86400000
+  const inScope = (path, time) => state.dimension !== 'all' || (state.scope === 'recent' ? time >= cutoff : state.scope !== 'todo' || pending.has(path))
+  state.projects = state.workspaces.filter(w => w.imageCount && inScope(w.path, w.lastActivity) &&
+    `${w.name} ${w.path}`.toLowerCase().includes(state.query.toLowerCase()))
+  const images = state.images.filter(image => inScope(image.workspacePath, image.ts || image.mtime) &&
+    (state.kind === 'all' || image.source === state.kind) && matchesQuery(image))
+  state.flat = board ? [] : images
+  renderToolbar()
+  if (state.loading) {
     empty.hidden = false
-    empty.innerHTML = state.loading
-      ? '<p>正在整理图片…</p>'
-      : state.scope === 'workspace'
-        ? '<p><b>这个项目还没有图片</b></p><p>AI 看过或生成过的图会出现在这里；也可以换成「全部项目」看别的项目。</p>'
-        : state.dimension === 'session'
-          ? '<p><b>这次对话还没有图片</b></p><p>让 AI 看一张图、截一张图，这里就会长出来；也可以切到「全部项目」。</p>'
-        : '<p><b>还没有可展示的图片</b></p><p>在 DSH 里让 AI 看一张图、截一张图，或往项目目录里放几张设计稿，这里就会长出来。</p>'
+    empty.textContent = '正在整理图片…'
     return
   }
+  if (state.error) return showEmpty()
+  if (board) return renderBoard()
+  if (!images.length) return showEmpty()
   empty.hidden = true
 
   const groups = new Map()
@@ -457,21 +466,19 @@ function renderGrid() {
   }
   const ordered = [...groups.values()].sort((a, b) => b.ts - a.ts)
 
-  wrap.querySelectorAll('.day-group, .empty').forEach(node => {
-    if (!node.classList.contains('empty')) node.remove()
-  })
-
+  state.flat = ordered.flatMap(group => group.items)
+  let position = 0
   const html = ordered
     .map(group => {
       const cells = group.items
         .map(image => {
           const kindClass = image.source === 'file' ? 'file' : ''
           const badge = image.name || (image.filePath ? image.filePath.split('/').pop() : '')
-          return `<div class="cell" data-key="${escapeHtml(image.sha || image.filePath || '')}">
+          return `<button class="cell" data-index="${position++}" title="${escapeHtml(badge || image.sessionTitle || '查看图片')}">
             <img loading="lazy" src="${thumbUrl(image, 320)}" alt="${escapeHtml(badge)}" />
             <span class="cell-kind ${kindClass}"></span>
             <span class="cell-badge">${escapeHtml(badge)}</span>
-          </div>`
+          </button>`
         })
         .join('')
       return `<section class="day-group">
@@ -483,30 +490,31 @@ function renderGrid() {
   wrap.insertAdjacentHTML('beforeend', html)
 
   wrap.querySelectorAll('.cell').forEach(cell => {
-    cell.addEventListener('click', () => {
-      const key = cell.dataset.key
-      const target = images.find(image => (image.sha || image.filePath || '') === key)
-      const index = state.images.indexOf(target)
-      openLightbox(index >= 0 ? index : 0)
-    })
+    cell.addEventListener('click', () => openLightbox(Number(cell.dataset.index)))
   })
 }
 
 /* ---------------- 灯箱 ---------------- */
 
 function openLightbox(index) {
-  if (!state.images.length) return
-  const target = state.images[index]
+  if (!state.flat[index]) return
+  const target = state.flat[index]
   track('open-lightbox', target && target.workspacePath ? target.workspacePath : state.activePath)
   state.index = index
   const lightbox = el('lb')
+  el('app').inert = true
   lightbox.hidden = false
+  el('lb-close').focus()
   postToHost({ type: 'dsh-gallery:expand' })
   renderLightbox()
 }
 
 function closeLightbox() {
   el('lb').hidden = true
+  el('app').inert = false
+  const cell = $gridWrap.querySelector(`.cell[data-index="${state.index}"]`)
+  cell?.focus({ preventScroll: true })
+  cell?.scrollIntoView({ block: 'nearest' })
   state.index = -1
   // 只退回上一层：dock 形态关掉大图后仍停在网格，Esc 再按一次才关 dock
   postToHost({ type: 'dsh-gallery:collapse' })
@@ -515,40 +523,40 @@ function closeLightbox() {
 function stepLightbox(delta) {
   if (state.index < 0) return
   const next = state.index + delta
-  if (next < 0 || next >= state.images.length) return
+  if (next < 0 || next >= state.flat.length) return
   state.index = next
   renderLightbox()
 }
 
 function renderLightbox() {
-  const image = state.images[state.index]
+  const image = state.flat[state.index]
   if (!image) return
   const workspaceName = state.workspace?.name || image.workspaceName || ''
 
   el('lb-project').textContent = workspaceName || (image.source === 'file' ? '磁盘图片' : '会话图片')
   el('lb-session').textContent = image.source === 'file' ? (image.filePath || '').replace(/^.*?\/([^/]+)\/([^/]+)$/, '…/$1/$2') : image.sessionTitle || ''
-  el('lb-counter').textContent = `${state.index + 1} / ${state.images.length}`
+  el('lb-counter').textContent = `${state.index + 1} / ${state.flat.length}`
   el('lb-prev').disabled = state.index <= 0
-  el('lb-next').disabled = state.index >= state.images.length - 1
+  el('lb-next').disabled = state.index >= state.flat.length - 1
 
   // 显示用 1600 的中图：sips 生成的 JPEG 体积只有原图零头，解码也快，
   // 这就是 voidImageViewer 的纪律——「够看的分辨率」而不是「原图」。
   // 想看原图像素时点「原图」按钮（按需再拉，不阻塞首屏）。
   const img = el('lb-img')
   const medium = thumbUrl(image, 1600)
+  img.onerror = () => toast('预览加载失败，可尝试查看原图')
   img.src = medium
   img.alt = image.name || ''
   state.showingOriginal = false
-  const wanted = image.sha || image.filePath || image.key
   // 预取左右各一张中图，翻页不等
   for (const offset of [1, -1]) {
-    const neighbour = state.images[state.index + offset]
+    const neighbour = state.flat[state.index + offset]
     if (neighbour) {
       const probe = new Image()
       probe.src = thumbUrl(neighbour, 1600)
     }
   }
-  state.currentKey = wanted
+  document.querySelector('.lb-info').scrollTop = 0
 
   const prompt = image.prompt || ''
   el('lb-prompt').textContent = prompt || (image.source === 'file' ? '这张图不是 AI 看图产生的，是项目目录里的文件。' : '这次会话没有留下人类原话（可能是子代理自己跑的任务）。')
@@ -570,26 +578,27 @@ function renderLightbox() {
   el('lb-meta').innerHTML = meta.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')
 
   // 底部胶片条：同一会话的图排一排，左右切换也在这里点
-  const siblings = state.images
+  const siblings = state.flat
     .map((candidate, position) => ({ candidate, position }))
     .filter(item => item.candidate.sessionId && item.candidate.sessionId === image.sessionId)
-  const stripItems = siblings.length > 1 ? siblings : state.images.map((candidate, position) => ({ candidate, position }))
+  const stripItems = siblings.length > 1 ? siblings : state.flat.map((candidate, position) => ({ candidate, position }))
+  const current = stripItems.findIndex(item => item.position === state.index)
+  const start = Math.max(0, Math.min(current - 20, stripItems.length - 40))
   el('lb-strip').innerHTML = stripItems
-    .slice(0, 40)
+    .slice(start, start + 40)
     .map(item => `<img src="${thumbUrl(item.candidate, 320)}" data-index="${item.position}" class="${item.position === state.index ? 'is-on' : ''}" alt="" title="${escapeHtml(item.candidate.name || '')}" />`)
     .join('')
   for (const node of el('lb-strip').querySelectorAll('img')) {
     node.addEventListener('click', () => {
       state.index = Number(node.dataset.index)
       renderLightbox()
-      node.scrollIntoView({ inline: 'center', block: 'nearest' })
     })
   }
   const active = el('lb-strip').querySelector('img.is-on')
   if (active) active.scrollIntoView({ inline: 'center', block: 'nearest' })
 
   const actions = []
-  if (image.sessionId) actions.push('<button class="ghost-btn primary" data-action="open-session">回到这次会话</button>')
+  if (window.parent !== window && image.sessionId) actions.push('<button class="ghost-btn primary" data-action="open-session">回到这次会话</button>')
   if (where) actions.push('<button class="ghost-btn" data-action="copy-path">复制路径</button>')
   actions.push('<button class="ghost-btn" data-action="toggle-original">看原图</button>')
   el('lb-actions').innerHTML = actions.join('')
@@ -603,15 +612,19 @@ function renderLightbox() {
       if (action === 'toggle-original') {
         const original = fullUrl(image)
         if (!state.showingOriginal) {
+          button.disabled = true
           button.textContent = '载入中…'
           const probe = new Image()
           probe.onload = () => {
+            if (!button.isConnected || state.index < 0) return
+            button.disabled = false
             el('lb-img').src = original
             state.showingOriginal = true
             button.textContent = '看中图'
           }
           probe.onerror = () => {
-            button.textContent = '原图加载失败'
+            button.disabled = false
+            button.textContent = '重试原图'
           }
           probe.src = original
         } else {
@@ -636,25 +649,17 @@ function renderLightbox() {
 /* ---------------- 交互 ---------------- */
 
 function bind() {
+  el('compact-scope').addEventListener('change', event => navigate('all', event.target.value))
   for (const button of $railScope.querySelectorAll('.rail-scope-item')) {
     button.addEventListener('click', () => {
-      state.scope = button.dataset.scope
-      state.activePath = ''
-      state.activeSession = ''
-      $railScope.querySelectorAll('.rail-scope-item').forEach(node => node.classList.toggle('is-on', node === button))
-      renderRail()
-      loadScopeImages()
+      navigate('all', button.dataset.scope)
     })
   }
-  const scopeButton = $railScope.querySelector(`[data-scope="${state.scope === 'workspace' ? 'all' : state.scope}"]`)
-  if (scopeButton) scopeButton.classList.add('is-on')
-
   for (const button of el('seg').querySelectorAll('.seg-item')) {
     button.addEventListener('click', () => {
       state.kind = button.dataset.kind
-      el('seg').querySelectorAll('.seg-item').forEach(node => node.classList.toggle('is-on', node === button))
-      if (state.scope === 'workspace' && state.activePath) loadWorkspace(state.activePath)
-      else loadScopeImages()
+      if (state.dimension === 'all' || state.error) loadDimension()
+      else renderGrid()
     })
   }
 
@@ -666,28 +671,29 @@ function bind() {
   syncDimensionUI()
   document.querySelectorAll('#seg-view .seg-item').forEach(button => {
     button.addEventListener('click', () => {
+      if (state.view === button.dataset.view) return
       state.view = button.dataset.view
-      syncDimensionUI()
-      renderGrid()
+      state.query = el('search').value = ''
+      state.kind = 'all'
+      loadDimension()
     })
   })
   document.querySelectorAll('#seg-dim .seg-item').forEach(button => {
     button.addEventListener('click', () => {
-      state.dimension = button.dataset.dim
-      syncDimensionUI()
-      loadDimension()
+      navigate(button.dataset.dim)
     })
   })
   el('refresh').addEventListener('click', () => refreshAll(true))
   const openRight = el('open-right')
   if (openRight) {
+    openRight.hidden = !overlay
     openRight.addEventListener('click', () => {
-      postToHost({ type: 'dsh-gallery:open-right', path: state.activePath, sessionId: state.activeSession })
+      postToHost({ type: 'dsh-gallery:open-right', path: state.dimension === 'all' ? '' : state.activePath, sessionId: state.dimension === 'session' ? state.activeSession : '' })
     })
   }
   const dockClose = el('dock-close')
   if (dockClose) {
-    dockClose.hidden = false
+    dockClose.hidden = !overlay
     dockClose.addEventListener('click', () => postToHost({ type: 'dsh-gallery:close' }))
   }
   el('lb-close').addEventListener('click', closeLightbox)
@@ -698,9 +704,21 @@ function bind() {
   })
 
   document.addEventListener('keydown', event => {
+    if (event.isComposing) return
+    if (el('lb').hidden && event.key === '/' && event.target !== el('search')) {
+      event.preventDefault()
+      el('search').focus()
+      return
+    }
     if (event.key === 'Escape' && el('lb').hidden) {
+      if (state.query) {
+        event.preventDefault()
+        state.query = el('search').value = ''
+        renderGrid()
+        return
+      }
       // 大图已经是关的：再按 Esc 就是「退出这一层」——dock 形态直接关掉面板回到对话
-      if (MODE === 'dock') postToHost({ type: 'dsh-gallery:close' })
+      if (overlay) postToHost({ type: 'dsh-gallery:close' })
       return
     }
     if (el('lb').hidden) return
@@ -720,7 +738,7 @@ function bind() {
       if (!el('lb').hidden) closeLightbox()
     }
     if (message.type === 'dsh-gallery:focus' && message.key) {
-      const index = state.images.findIndex(image => (image.sha || image.filePath || image.key) === message.key)
+      const index = state.flat.findIndex(image => (image.sha || image.filePath || image.key) === message.key)
       if (index >= 0) openLightbox(index)
     }
   })
@@ -730,20 +748,16 @@ function bind() {
 
 async function boot() {
   document.documentElement.dataset.theme = state.theme
-  if (state.activePath) state.scope = 'workspace'
+  if (state.dimension === 'workspace') state.scope = 'workspace'
   bind()
   postToHost({ type: 'dsh-gallery:ready', mode: MODE })
-  await loadSummary()
-  await loadDimension()
+  await refreshAll(false)
   track(MODE === 'dock' ? 'open-dock' : 'open-full', state.activePath)
   if (state.focusKey) {
-    const index = state.images.findIndex(image => (image.sha || image.filePath || image.key) === state.focusKey)
+    const index = state.flat.findIndex(image => (image.sha || image.filePath || image.key) === state.focusKey)
     if (index >= 0) openLightbox(index)
     state.focusKey = ''
   }
 }
 
-boot().catch(error => {
-  console.error(error)
-  $gridWrap.innerHTML = `<div class="empty">图库加载失败：${escapeHtml(error.message)}</div>`
-})
+boot()

@@ -38,6 +38,11 @@
               <button class="seg-item" data-dim="workspace" title="当前项目目录里 AI 看过的图 + 目录里的图">当前项目</button>
               <button class="seg-item" data-dim="all" title="所有项目的最新图片（按天分组）">全部项目</button>
             </div>
+            <select id="compact-scope" aria-label="筛选范围" hidden>
+              <option value="all">全部图片</option>
+              <option value="recent">最近 7 天</option>
+              <option value="todo">有未完成待办</option>
+            </select>
             <div class="seg" id="seg-view" hidden title="全部项目时切换：按天网格 / 按项目看板">
               <button class="seg-item is-on" data-view="grid">网格</button>
               <button class="seg-item" data-view="board">看板</button>
@@ -47,7 +52,7 @@
               <button class="seg-item" data-kind="session">会话图</button>
               <button class="seg-item" data-kind="file" title="项目目录里的图：限深 3 层、跳过 node_modules/.git/dist、近 240 天、单张 ≤30MB（不是全盘搜索）">项目目录</button>
             </div>
-            <input class="search" id="search" type="search" placeholder="搜文件名 / 会话标题" spellcheck="false" />
+            <input class="search" id="search" type="search" aria-label="搜索相册" title="按 / 搜索，Esc 清除" placeholder="搜图片、会话或项目" spellcheck="false" />
             <button class="icon-btn" id="refresh" title="重建索引">↻</button>
             <button class="icon-btn" id="open-right" title="停靠到右侧栏">⇥</button>
             <button class="icon-btn" id="dock-close" title="关闭 (Esc)" hidden>✕</button>
@@ -59,14 +64,14 @@
       </main>
     </div>
 
-    <div class="lb" id="lb" hidden>
+    <div class="lb" id="lb" role="dialog" aria-modal="true" aria-label="图片预览" hidden>
       <div class="lb-bar">
         <div class="lb-bar-main">
           <span class="lb-project" id="lb-project"></span>
           <span class="lb-session" id="lb-session"></span>
         </div>
         <div class="lb-bar-side">
-          <span class="lb-counter" id="lb-counter"></span>
+          <span class="lb-counter" id="lb-counter" aria-live="polite"></span>
           <button class="icon-btn" id="lb-close" title="关闭 (Esc)">✕</button>
         </div>
       </div>
@@ -88,7 +93,7 @@
       <div class="lb-strip" id="lb-strip"></div>
     </div>
 
-    <div class="toast" id="toast" hidden></div>
+    <div class="toast" id="toast" role="status" hidden></div>
     <script src="app.js" type="module"></script>
   </body>
 </html>
